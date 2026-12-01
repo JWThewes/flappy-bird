@@ -1,0 +1,9 @@
+{
+  "name": "steampunk-flappy",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Steampunk-themed Flappy Bird clone built with Phaser 3",
+  "scripts": {
+    "test": "node --test test/logic.test.js"
+  }
+}
