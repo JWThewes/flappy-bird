@@ -3,54 +3,17 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Flappy Bird</title>
+<title>Steampunk Flappy</title>
 <style>
   * { margin: 0; padding: 0; }
-  body { background: #000; overflow: hidden; }
+  body { background: #1f1b18; overflow: hidden; }
+  #game-container { width: 100vw; height: 100vh; }
 </style>
 </head>
 <body>
+<div id="game-container" data-testid="game-container"></div>
 <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
-<script>
-class GameScene extends Phaser.Scene {
-  constructor() {
-    super('GameScene');
-  }
-
-  preload() {
-    // Asset loading will be added by task-pixel-art-assets
-  }
-
-  create() {
-    // Game object creation will be added by subsequent tasks
-  }
-
-  update() {
-    // Game loop logic will be added by subsequent tasks
-  }
-}
-
-const config = {
-  type: Phaser.AUTO,
-  width: 400,
-  height: 600,
-  parent: document.body,
-  backgroundColor: '#71c5cf',
-  physics: {
-    default: 'arcade',
-    arcade: {
-      gravity: { y: 0 },
-      debug: false
-    }
-  },
-  scale: {
-    mode: Phaser.Scale.FIT,
-    autoCenter: Phaser.Scale.CENTER_BOTH
-  },
-  scene: [GameScene]
-};
-
-const game = new Phaser.Game(config);
-</script>
+<script src="src/logic.js"></script>
+<script src="src/game.js"></script>
 </body>
 </html>
