@@ -2,40 +2,314 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Flappy Bird</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Pixel Flappy Bird</title>
 <style>
   * { margin: 0; padding: 0; }
-  body { background: #000; overflow: hidden; }
+  html, body { height: 100%; }
+  body { background: #000; overflow: hidden; touch-action: none; }
+  canvas { image-rendering: pixelated; image-rendering: crisp-edges; }
 </style>
 </head>
 <body>
 <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
 <script>
+const WIDTH = 400;
+const HEIGHT = 600;
+const GROUND_HEIGHT = 80;
+const PIXEL_SCALE = 3; // each art pixel is a 3x3 block on the 400x600 canvas
+const GRAVITY = 1100;
+const FLAP_VELOCITY = -340;
+const PIPE_SPEED = 140;
+const PIPE_INTERVAL_MS = 1500;
+const PIPE_GAP = 160;
+const PIPE_WIDTH_PX = 18; // art pixels
+const PIPE_MIN_MARGIN = 60;
+const RESTART_DELAY_MS = 600;
+const BEST_SCORE_KEY = 'pixelFlappyBest';
+
+const PALETTE = {
+  k: '#2b1d14', y: '#f7d51d', f: '#fff0a0', w: '#ffffff', o: '#e8602c',
+  g: '#5cb82e', G: '#3c8a1e', L: '#9be564', d: '#7a4a1e', D: '#ded895',
+  s: '#71c5cf', c: '#ffffff', h: '#8fd96a', t: '#4aa84a',
+};
+
+// Draw an array of strings (one char per art pixel) onto a canvas texture.
+function makeTexture(scene, key, rows, width) {
+  const height = rows.length;
+  const tex = scene.textures.createCanvas(key, width, height);
+  const ctx = tex.getContext();
+  rows.forEach((row, y) => {
+    for (let x = 0; x < width; x++) {
+      const color = PALETTE[row[x]];
+      if (!color) continue;
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y, 1, 1);
+    }
+  });
+  tex.refresh();
+  tex.setFilter(Phaser.Textures.FilterMode.NEAREST);
+}
+
+const BIRD_BODY = [
+  '....kkkkkk....',
+  '..kkyyyywwwk..',
+  '.kyyyyyyywkwk.',
+  'kyyyyyyyywwwk.',
+  'kyyyyyyyykkkkk',
+  'kyyyyyyykooooo',
+  '.kyyyyykoooook',
+  '..kkkkkk.kkk..',
+];
+// Wing pixel offsets per animation frame: [x, y] on the body.
+const BIRD_WINGS = [
+  [[2, 3], [3, 3], [4, 3], [2, 4], [3, 4]],
+  [[2, 4], [3, 4], [4, 4], [2, 5], [3, 5]],
+  [[2, 5], [3, 5], [4, 5], [2, 6], [3, 6]],
+];
+
+function makeBirdFrames(scene) {
+  BIRD_WINGS.forEach((wing, i) => {
+    const rows = BIRD_BODY.map((r) => r.split(''));
+    wing.forEach(([x, y]) => { rows[y][x] = 'f'; });
+    wing.slice(0, 1).forEach(([x, y]) => { rows[y][x] = 'k'; });
+    makeTexture(scene, 'bird' + i, rows.map((r) => r.join('')), 14);
+  });
+}
+
+function makePipeTextures(scene) {
+  const body = [];
+  for (let i = 0; i < 4; i++) body.push('kLggggggggggGGGGGk'.slice(0, PIPE_WIDTH_PX));
+  makeTexture(scene, 'pipeBody', body, PIPE_WIDTH_PX);
+  const cap = [];
+  cap.push('k'.repeat(PIPE_WIDTH_PX));
+  for (let i = 0; i < 4; i++) cap.push('kLLgggggggggGGGGk'.padEnd(PIPE_WIDTH_PX - 1, 'G') + 'k');
+  cap.push('k'.repeat(PIPE_WIDTH_PX));
+  makeTexture(scene, 'pipeCap', cap, PIPE_WIDTH_PX);
+}
+
+function makeGroundTexture(scene) {
+  const rows = ['hhhhhhhhhhhhhhhh', 'tttttttttttttttt', 'kkkkkkkkkkkkkkkk'];
+  for (let i = 0; i < 10; i++) rows.push('DDDDDDdDDDDDDDdD');
+  makeTexture(scene, 'ground', rows, 16);
+}
+
+function makeCloudTexture(scene) {
+  makeTexture(scene, 'cloud', [
+    '....cccc......',
+    '..cccccccc.cc.',
+    '.cccccccccccc.',
+    'cccccccccccccc',
+  ], 14);
+}
+
+function makeCityTexture(scene) {
+  const rows = [];
+  const skyline = [6, 9, 5, 11, 7, 4, 10, 8];
+  const w = 8 * 8;
+  for (let y = 0; y < 12; y++) {
+    let row = '';
+    skyline.forEach((h) => {
+      const filled = y >= 12 - h;
+      row += filled ? 't'.repeat(7) + 'h' : '.'.repeat(8);
+    });
+    rows.push(row);
+  }
+  makeTexture(scene, 'city', rows, w);
+}
+
+function loadBestScore() {
+  try {
+    const value = parseInt(window.localStorage.getItem(BEST_SCORE_KEY), 10);
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch (err) {
+    console.warn('Best score unavailable (storage read failed):', err);
+    return 0;
+  }
+}
+
+function saveBestScore(score) {
+  try {
+    window.localStorage.setItem(BEST_SCORE_KEY, String(score));
+  } catch (err) {
+    console.warn('Best score not saved (storage write failed):', err);
+  }
+}
+
 class GameScene extends Phaser.Scene {
   constructor() {
     super('GameScene');
   }
 
   preload() {
-    // Asset loading will be added by task-pixel-art-assets
+    // No external assets: all textures are generated at runtime in create().
   }
 
   create() {
-    // Game object creation will be added by subsequent tasks
+    this.generateTextures();
+    this.state = 'start';
+    this.score = 0;
+    this.best = loadBestScore();
+    this.overAt = 0;
+
+    this.add.rectangle(0, 0, WIDTH, HEIGHT, 0x71c5cf).setOrigin(0);
+    this.clouds = this.add.tileSprite(0, 120, WIDTH, 14 * PIXEL_SCALE, 'cloud')
+      .setOrigin(0).setTileScale(PIXEL_SCALE).setAlpha(0.8);
+    this.city = this.add.tileSprite(0, HEIGHT - GROUND_HEIGHT - 12 * PIXEL_SCALE, WIDTH, 12 * PIXEL_SCALE, 'city')
+      .setOrigin(0).setTileScale(PIXEL_SCALE);
+
+    this.pipes = this.physics.add.group({ allowGravity: false, immovable: true });
+
+    this.ground = this.add.tileSprite(0, HEIGHT - GROUND_HEIGHT, WIDTH, GROUND_HEIGHT, 'ground')
+      .setOrigin(0).setTileScale(PIXEL_SCALE).setDepth(5);
+    this.physics.add.existing(this.ground, true);
+
+    this.anims.create({
+      key: 'flap',
+      frames: [{ key: 'bird0' }, { key: 'bird1' }, { key: 'bird2' }, { key: 'bird1' }],
+      frameRate: 12,
+      repeat: -1,
+    });
+    this.bird = this.physics.add.sprite(100, HEIGHT / 2, 'bird0').setScale(PIXEL_SCALE).setDepth(10);
+    this.bird.body.setSize(10, 8).setOffset(2, 1);
+    this.bird.body.setAllowGravity(false);
+    this.bird.play('flap');
+    this.hoverTween = this.tweens.add({
+      targets: this.bird, y: this.bird.y + 12, duration: 450, yoyo: true, repeat: -1, ease: 'Sine.inOut',
+    });
+
+    this.scoreText = this.add.text(WIDTH / 2, 50, '0', this.textStyle(40)).setOrigin(0.5).setDepth(20).setVisible(false);
+    this.titleText = this.add.text(WIDTH / 2, 170, 'PIXEL FLAPPY', this.textStyle(36)).setOrigin(0.5).setDepth(20);
+    this.hintText = this.add.text(WIDTH / 2, 380, 'TAP / SPACE TO FLAP', this.textStyle(18)).setOrigin(0.5).setDepth(20);
+    this.overText = this.add.text(WIDTH / 2, 200, '', { ...this.textStyle(20), align: 'center' })
+      .setOrigin(0.5).setDepth(20).setVisible(false);
+
+    this.physics.add.overlap(this.bird, this.pipes, () => this.endGame());
+    this.physics.add.collider(this.bird, this.ground, () => this.endGame());
+
+    this.input.on('pointerdown', () => this.handleInput());
+    this.input.keyboard.on('keydown-SPACE', (e) => { e.preventDefault(); this.handleInput(); });
+    this.input.keyboard.on('keydown-UP', (e) => { e.preventDefault(); this.handleInput(); });
+    this.input.keyboard.addCapture('SPACE,UP');
   }
 
-  update() {
-    // Game loop logic will be added by subsequent tasks
+  textStyle(size) {
+    return {
+      fontFamily: '"Courier New", monospace', fontStyle: 'bold', fontSize: size + 'px',
+      color: '#ffffff', stroke: '#2b1d14', strokeThickness: Math.max(4, size / 5),
+    };
+  }
+
+  generateTextures() {
+    if (this.textures.exists('bird0')) return; // textures persist across scene restarts
+    makeBirdFrames(this);
+    makePipeTextures(this);
+    makeGroundTexture(this);
+    makeCloudTexture(this);
+    makeCityTexture(this);
+  }
+
+  handleInput() {
+    if (this.state === 'start') this.startGame();
+    if (this.state === 'play') this.flap();
+    else if (this.state === 'over' && this.time.now - this.overAt > RESTART_DELAY_MS) this.scene.restart();
+  }
+
+  startGame() {
+    this.state = 'play';
+    this.hoverTween.stop();
+    this.titleText.setVisible(false);
+    this.hintText.setVisible(false);
+    this.scoreText.setVisible(true);
+    this.bird.body.setAllowGravity(true);
+    this.bird.body.setGravityY(GRAVITY);
+    this.spawnPipes();
+    this.spawnTimer = this.time.addEvent({ delay: PIPE_INTERVAL_MS, loop: true, callback: () => this.spawnPipes() });
+  }
+
+  flap() {
+    this.bird.setVelocityY(FLAP_VELOCITY);
+  }
+
+  spawnPipes() {
+    const playHeight = HEIGHT - GROUND_HEIGHT;
+    const gapTop = Phaser.Math.Between(PIPE_MIN_MARGIN, playHeight - PIPE_MIN_MARGIN - PIPE_GAP);
+    const width = PIPE_WIDTH_PX * PIXEL_SCALE;
+    const capH = 6 * PIXEL_SCALE;
+    const x = WIDTH + width;
+    const pair = { scored: false, parts: [] };
+
+    const addPipe = (y, height, capY, flip) => {
+      const body = this.add.tileSprite(x, y, width, height, 'pipeBody').setOrigin(0).setTileScale(PIXEL_SCALE);
+      const cap = this.add.image(x, capY, 'pipeCap').setOrigin(0).setScale(PIXEL_SCALE).setFlipY(flip);
+      this.pipes.add(body);
+      this.pipes.add(cap);
+      [body, cap].forEach((part) => {
+        part.body.setVelocityX(-PIPE_SPEED);
+        part.pair = pair;
+        pair.parts.push(part);
+      });
+    };
+    addPipe(0, gapTop - capH, gapTop - capH, false);
+    const bottomY = gapTop + PIPE_GAP;
+    addPipe(bottomY + capH, playHeight - bottomY - capH, bottomY, true);
+  }
+
+  update(time, delta) {
+    if (this.state !== 'over') {
+      const dx = (PIPE_SPEED * delta) / 1000;
+      this.ground.tilePositionX += dx / PIXEL_SCALE;
+      this.city.tilePositionX += (dx * 0.3) / PIXEL_SCALE;
+      this.clouds.tilePositionX += (dx * 0.15) / PIXEL_SCALE;
+    }
+    if (this.state !== 'play') return;
+
+    this.bird.angle = Phaser.Math.Clamp(this.bird.body.velocity.y / 12 - 10, -25, 80);
+    if (this.bird.y < 0) this.endGame();
+
+    this.pipes.getChildren().slice().forEach((part) => {
+      if (part.x + part.displayWidth < 0) {
+        part.destroy();
+        return;
+      }
+      const pair = part.pair;
+      if (!pair.scored && part.x + part.displayWidth < this.bird.x) {
+        pair.scored = true;
+        this.score += 1;
+        this.scoreText.setText(String(this.score));
+      }
+    });
+  }
+
+  endGame() {
+    if (this.state === 'over') return;
+    this.state = 'over';
+    this.overAt = this.time.now;
+    this.spawnTimer.remove();
+    this.pipes.setVelocityX(0);
+    this.bird.anims.stop();
+    this.cameras.main.shake(150, 0.01);
+
+    const isNewBest = this.score > this.best;
+    if (isNewBest) {
+      this.best = this.score;
+      saveBestScore(this.best);
+    }
+    this.scoreText.setVisible(false);
+    this.overText.setText(
+      `GAME OVER\n\nSCORE ${this.score}\nBEST ${this.best}${isNewBest ? '  NEW!' : ''}\n\nTAP TO RESTART`
+    ).setVisible(true);
   }
 }
 
 const config = {
   type: Phaser.AUTO,
-  width: 400,
-  height: 600,
+  width: WIDTH,
+  height: HEIGHT,
   parent: document.body,
   backgroundColor: '#71c5cf',
+  pixelArt: true,
+  roundPixels: true,
   physics: {
     default: 'arcade',
     arcade: {
