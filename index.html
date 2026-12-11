@@ -2,40 +2,306 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Flappy Bird</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Platform Sea</title>
 <style>
   * { margin: 0; padding: 0; }
-  body { background: #000; overflow: hidden; }
+  html, body { height: 100%; background: #04243a; overflow: hidden; }
+  canvas { touch-action: none; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
 </style>
 </head>
 <body>
 <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
 <script>
+const GAME_WIDTH = 400;
+const GAME_HEIGHT = 600;
+const FLOOR_HEIGHT = 60;
+const PLAY_HEIGHT = GAME_HEIGHT - FLOOR_HEIGHT;
+
+const GRAVITY = 1000;
+const FLAP_VELOCITY = -320;
+const SCROLL_SPEED = 160;
+const GAP_SIZE = 150;
+const GAP_MARGIN = 40; // min distance between a gap edge and the sky/floor
+const SPAWN_INTERVAL_MS = 1600;
+const CORAL_WIDTH = 60;
+const FISH_X = 100;
+const RESTART_DELAY_MS = 400; // ignore input briefly after game over so a mashed flap cannot skip the screen
+const BEST_SCORE_KEY = 'platform-sea-best';
+const BUBBLE_COUNT = 14;
+
+const State = { READY: 'ready', PLAYING: 'playing', OVER: 'over' };
+
+// Session fallback when localStorage is unavailable (private mode, blocked storage).
+let sessionBest = 0;
+
+function loadBestScore() {
+  try {
+    const stored = parseInt(window.localStorage.getItem(BEST_SCORE_KEY), 10);
+    return Number.isFinite(stored) ? Math.max(stored, sessionBest) : sessionBest;
+  } catch (err) {
+    console.warn('localStorage unavailable, using session best only:', err);
+    return sessionBest;
+  }
+}
+
+function saveBestScore(score) {
+  sessionBest = Math.max(sessionBest, score);
+  try {
+    window.localStorage.setItem(BEST_SCORE_KEY, String(sessionBest));
+  } catch (err) {
+    console.warn('Could not persist best score:', err);
+  }
+}
+
 class GameScene extends Phaser.Scene {
   constructor() {
     super('GameScene');
   }
 
   preload() {
-    // Asset loading will be added by task-pixel-art-assets
+    // All art is generated procedurally in create(); no external assets are needed.
   }
 
   create() {
-    // Game object creation will be added by subsequent tasks
+    this.state = State.READY;
+    this.score = 0;
+    this.best = loadBestScore();
+
+    this.createTextures();
+    this.createBackground();
+    this.createAmbience();
+
+    this.pipes = this.physics.add.group({ allowGravity: false, immovable: true });
+    this.floor = this.add.tileSprite(0, PLAY_HEIGHT, GAME_WIDTH, FLOOR_HEIGHT, 'seafloor').setOrigin(0, 0).setDepth(5);
+
+    this.fish = this.physics.add.sprite(FISH_X, PLAY_HEIGHT / 2, 'fish').setDepth(4);
+    this.fish.body.setSize(30, 20);
+    this.fish.body.setAllowGravity(false);
+
+    this.physics.add.overlap(this.fish, this.pipes, () => this.endGame(), null, this);
+
+    this.createHud();
+    this.setupInput();
+    this.bobTween = this.tweens.add({ targets: this.fish, y: this.fish.y - 12, duration: 600, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+
+    this.spawnTimer = null;
   }
 
-  update() {
-    // Game loop logic will be added by subsequent tasks
+  // ---- setup helpers ----
+
+  createTextures() {
+    if (this.textures.exists('fish')) return;
+    const g = this.make.graphics({ x: 0, y: 0, add: false });
+
+    // Fish: orange body, tail, eye
+    g.fillStyle(0xff8c42).fillEllipse(24, 18, 40, 28);
+    g.fillStyle(0xffb26b).fillEllipse(24, 24, 28, 12);
+    g.fillStyle(0xe8662a).fillTriangle(6, 18, -2, 6, -2, 30);
+    g.fillStyle(0xffffff).fillCircle(34, 14, 5);
+    g.fillStyle(0x111111).fillCircle(35, 14, 2.5);
+    g.generateTexture('fish', 48, 36);
+    g.clear();
+
+    // Coral column (drawn as a bottom column; flipped for the top one)
+    g.fillStyle(0xd94f6b).fillRect(6, 24, CORAL_WIDTH - 12, GAME_HEIGHT);
+    g.fillStyle(0xb83a56).fillRect(CORAL_WIDTH - 22, 24, 16, GAME_HEIGHT);
+    g.fillStyle(0xe8657f).fillRoundedRect(0, 0, CORAL_WIDTH, 34, 10);
+    g.fillStyle(0xf59ab0).fillCircle(14, 40, 4).fillCircle(40, 80, 4).fillCircle(20, 130, 4);
+    g.generateTexture('coral', CORAL_WIDTH, GAME_HEIGHT);
+    g.clear();
+
+    // Sea floor with sand and pebbles
+    g.fillStyle(0xe3c887).fillRect(0, 0, 64, FLOOR_HEIGHT);
+    g.fillStyle(0xc9ab67).fillRect(0, 0, 64, 8);
+    g.fillStyle(0xb39555).fillCircle(12, 30, 3).fillCircle(40, 44, 4).fillCircle(54, 24, 2);
+    g.generateTexture('seafloor', 64, FLOOR_HEIGHT);
+    g.clear();
+
+    // Bubble
+    g.lineStyle(2, 0xffffff, 0.8).strokeCircle(8, 8, 6);
+    g.fillStyle(0xffffff, 0.25).fillCircle(8, 8, 6);
+    g.generateTexture('bubble', 16, 16);
+    g.clear();
+
+    // Light ray
+    g.fillStyle(0xffffff, 1).fillTriangle(0, 0, 60, 0, 90, GAME_HEIGHT);
+    g.generateTexture('ray', 90, GAME_HEIGHT);
+    g.destroy();
+  }
+
+  createBackground() {
+    const key = 'sea-gradient';
+    if (!this.textures.exists(key)) {
+      const canvasTex = this.textures.createCanvas(key, GAME_WIDTH, GAME_HEIGHT);
+      const ctx = canvasTex.getContext();
+      const gradient = ctx.createLinearGradient(0, 0, 0, GAME_HEIGHT);
+      gradient.addColorStop(0, '#3fb6d9');
+      gradient.addColorStop(0.5, '#1670a8');
+      gradient.addColorStop(1, '#073a63');
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, GAME_WIDTH, GAME_HEIGHT);
+      canvasTex.refresh();
+    }
+    this.add.image(0, 0, key).setOrigin(0, 0).setDepth(0);
+  }
+
+  createAmbience() {
+    [40, 170, 290].forEach((x, i) => {
+      const ray = this.add.image(x, 0, 'ray').setOrigin(0, 0).setAlpha(0.06).setDepth(1);
+      this.tweens.add({ targets: ray, x: x + 30, alpha: 0.12, duration: 3000 + i * 700, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    });
+
+    this.bubbles = [];
+    for (let i = 0; i < BUBBLE_COUNT; i++) {
+      const bubble = this.add.image(0, 0, 'bubble').setDepth(2);
+      this.resetBubble(bubble, true);
+      this.bubbles.push(bubble);
+    }
+  }
+
+  resetBubble(bubble, randomY) {
+    const scale = Phaser.Math.FloatBetween(0.4, 1);
+    bubble.setScale(scale).setAlpha(Phaser.Math.FloatBetween(0.3, 0.7));
+    bubble.x = Phaser.Math.Between(0, GAME_WIDTH);
+    bubble.y = randomY ? Phaser.Math.Between(0, PLAY_HEIGHT) : PLAY_HEIGHT + 10;
+    bubble.riseSpeed = 15 + scale * 35;
+  }
+
+  createHud() {
+    const style = { fontFamily: 'Arial, sans-serif', color: '#ffffff', stroke: '#06304f', strokeThickness: 5, align: 'center' };
+    this.scoreText = this.add.text(GAME_WIDTH / 2, 40, '0', { ...style, fontSize: '48px', fontStyle: 'bold' })
+      .setOrigin(0.5).setDepth(10);
+    this.promptText = this.add.text(GAME_WIDTH / 2, 300, 'Tap, click or press Space\nto swim', { ...style, fontSize: '26px' })
+      .setOrigin(0.5).setDepth(10);
+    this.overText = this.add.text(GAME_WIDTH / 2, 230, '', { ...style, fontSize: '28px' })
+      .setOrigin(0.5).setDepth(10).setVisible(false);
+  }
+
+  setupInput() {
+    this.input.on('pointerdown', () => this.handleAction());
+    this.input.keyboard.on('keydown-SPACE', (event) => {
+      event.preventDefault();
+      this.handleAction();
+    });
+  }
+
+  // ---- game flow ----
+
+  handleAction() {
+    switch (this.state) {
+      case State.READY:
+        this.startGame();
+        this.flap();
+        break;
+      case State.PLAYING:
+        this.flap();
+        break;
+      case State.OVER:
+        if (this.time.now - this.overAt >= RESTART_DELAY_MS) this.scene.restart();
+        break;
+    }
+  }
+
+  startGame() {
+    this.state = State.PLAYING;
+    this.bobTween.stop();
+    this.promptText.setVisible(false);
+    this.fish.body.setAllowGravity(true);
+    this.fish.body.setGravityY(GRAVITY);
+    this.spawnPipePair();
+    this.spawnTimer = this.time.addEvent({ delay: SPAWN_INTERVAL_MS, loop: true, callback: this.spawnPipePair, callbackScope: this });
+  }
+
+  flap() {
+    this.fish.setVelocityY(FLAP_VELOCITY);
+  }
+
+  spawnPipePair() {
+    const minCenter = GAP_SIZE / 2 + GAP_MARGIN;
+    const maxCenter = PLAY_HEIGHT - GAP_SIZE / 2 - GAP_MARGIN;
+    const gapCenter = Phaser.Math.Between(minCenter, maxCenter);
+    const x = GAME_WIDTH + CORAL_WIDTH;
+
+    const bottom = this.pipes.create(x, gapCenter + GAP_SIZE / 2, 'coral').setOrigin(0.5, 0);
+    const top = this.pipes.create(x, gapCenter - GAP_SIZE / 2, 'coral').setOrigin(0.5, 1).setFlipY(true);
+    [bottom, top].forEach((pipe) => {
+      pipe.setDepth(3).setVelocityX(-SCROLL_SPEED);
+      pipe.body.setAllowGravity(false);
+    });
+    top.scoreMarker = true; // one point per pair, awarded via the top piece
+  }
+
+  addPoint() {
+    this.score += 1;
+    this.scoreText.setText(String(this.score));
+  }
+
+  endGame() {
+    if (this.state !== State.PLAYING) return;
+    this.state = State.OVER;
+    this.overAt = this.time.now;
+    if (this.spawnTimer) this.spawnTimer.remove(false);
+    this.pipes.setVelocityX(0);
+    this.fish.setVelocity(0, 0);
+    this.cameras.main.shake(150, 0.008);
+
+    const isNewBest = this.score > this.best;
+    if (isNewBest) {
+      this.best = this.score;
+      saveBestScore(this.score);
+    }
+    this.overText
+      .setText(`Game Over\nScore ${this.score}   Best ${this.best}${isNewBest ? '  NEW!' : ''}\n\nTap to swim again`)
+      .setVisible(true);
+  }
+
+  update(time, delta) {
+    this.updateAmbience(delta);
+    if (this.state === State.OVER) return;
+
+    const dt = delta / 1000;
+    this.floor.tilePositionX += SCROLL_SPEED * dt;
+    if (this.state !== State.PLAYING) return;
+
+    this.fish.angle = Phaser.Math.Clamp(this.fish.body.velocity.y / 8 - 10, -25, 70);
+
+    // Keep the fish under the top edge; hitting the floor ends the run.
+    const halfHeight = this.fish.body.height / 2;
+    if (this.fish.body.center.y - halfHeight < 0) {
+      this.fish.y += halfHeight - this.fish.body.center.y;
+      if (this.fish.body.velocity.y < 0) this.fish.setVelocityY(0);
+    }
+    if (this.fish.body.center.y + halfHeight >= PLAY_HEIGHT) {
+      this.endGame();
+      return;
+    }
+
+    this.pipes.getChildren().slice().forEach((pipe) => {
+      if (pipe.x < -CORAL_WIDTH) {
+        pipe.destroy();
+      } else if (pipe.scoreMarker && !pipe.scored && pipe.x + CORAL_WIDTH / 2 < this.fish.x) {
+        pipe.scored = true;
+        this.addPoint();
+      }
+    });
+  }
+
+  updateAmbience(delta) {
+    const dt = delta / 1000;
+    this.bubbles.forEach((bubble) => {
+      bubble.y -= bubble.riseSpeed * dt;
+      if (bubble.y < -10) this.resetBubble(bubble, false);
+    });
   }
 }
 
 const config = {
   type: Phaser.AUTO,
-  width: 400,
-  height: 600,
+  width: GAME_WIDTH,
+  height: GAME_HEIGHT,
   parent: document.body,
-  backgroundColor: '#71c5cf',
+  backgroundColor: '#073a63',
   physics: {
     default: 'arcade',
     arcade: {
@@ -51,6 +317,7 @@ const config = {
 };
 
 const game = new Phaser.Game(config);
+game.canvas.setAttribute('data-testid', 'game-canvas');
 </script>
 </body>
 </html>
