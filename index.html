@@ -2,40 +2,340 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Flappy Bird</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Platform San Fran</title>
 <style>
   * { margin: 0; padding: 0; }
-  body { background: #000; overflow: hidden; }
+  html, body { height: 100%; background: #1b2a41; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+  canvas { touch-action: none; }
 </style>
 </head>
 <body>
 <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
 <script>
+const W = 400;
+const H = 600;
+const GROUND_H = 60;
+const GROUND_Y = H - GROUND_H;
+const GRAVITY = 1100;
+const FLAP_VELOCITY = -330;
+const SCROLL_SPEED = 150;
+const GAP_SIZE = 160;
+const GAP_MIN_CENTER = 130;
+const GAP_MAX_CENTER = GROUND_Y - 130;
+const SPAWN_INTERVAL_MS = 1500;
+const TOWER_W = 64;
+const BIRD_X = 100;
+const RESTART_LOCK_MS = 400;
+const BEST_KEY = 'platformSanFran.best';
+
+const ORANGE = 0xc0392b; // International Orange
+const ORANGE_LIGHT = 0xe2583e;
+
+// localStorage can throw (private mode, disabled storage); fall back to session memory.
+let sessionBest = 0;
+function loadBest() {
+  try {
+    const v = parseInt(window.localStorage.getItem(BEST_KEY), 10);
+    return Number.isFinite(v) ? v : sessionBest;
+  } catch (e) {
+    console.warn('localStorage unavailable, best score is session-only', e);
+    return sessionBest;
+  }
+}
+function saveBest(v) {
+  sessionBest = v;
+  try {
+    window.localStorage.setItem(BEST_KEY, String(v));
+  } catch (e) {
+    console.warn('localStorage unavailable, best score is session-only', e);
+  }
+}
+
+// Tiny WebAudio synth: no audio files. Off by default.
+class Sfx {
+  constructor() { this.enabled = false; this.ctx = null; }
+  toggle() {
+    this.enabled = !this.enabled;
+    if (this.enabled && !this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) { this.enabled = false; return; }
+      this.ctx = new AC();
+    }
+    if (this.enabled && this.ctx.state === 'suspended') this.ctx.resume();
+  }
+  tone(freq, endFreq, dur, type) {
+    if (!this.enabled || !this.ctx) return;
+    const t = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t);
+    osc.frequency.exponentialRampToValueAtTime(endFreq, t + dur);
+    gain.gain.setValueAtTime(0.15, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    osc.connect(gain).connect(this.ctx.destination);
+    osc.start(t);
+    osc.stop(t + dur);
+  }
+  flap() { this.tone(380, 620, 0.12, 'square'); }
+  score() { this.tone(880, 1320, 0.15, 'sine'); }
+  crash() { this.tone(220, 55, 0.35, 'sawtooth'); }
+}
+
 class GameScene extends Phaser.Scene {
   constructor() {
     super('GameScene');
   }
 
   preload() {
-    // Asset loading will be added by task-pixel-art-assets
+    // All art is procedurally drawn in makeTextures(); nothing to load.
   }
 
   create() {
-    // Game object creation will be added by subsequent tasks
+    this.sfx = new Sfx();
+    this.best = loadBest();
+    this.makeTextures();
+    this.buildBackground();
+
+    this.towers = this.physics.add.group({ allowGravity: false, immovable: true });
+    this.bird = this.physics.add.sprite(BIRD_X, H / 2, 'bird');
+    this.bird.setCircle(11, 3, 3).setDepth(10);
+    this.bird.body.setAllowGravity(false);
+    this.physics.add.overlap(this.bird, this.towers, () => this.endRun());
+
+    this.buildHud();
+    this.bindInput();
+    this.spawnTimer = null;
+    this.resetRun();
   }
 
-  update() {
-    // Game loop logic will be added by subsequent tasks
+  // ---------- art ----------
+  makeTextures() {
+    const g = this.make.graphics({ x: 0, y: 0, add: false });
+
+    // Bird: a little seagull
+    g.fillStyle(0xf5f5f0).fillEllipse(17, 17, 28, 20);
+    g.fillStyle(0xcfd8dc).fillEllipse(12, 19, 14, 10);
+    g.fillStyle(0xffb300).fillTriangle(27, 14, 34, 17, 27, 20);
+    g.fillStyle(0x000000).fillCircle(22, 13, 2);
+    g.generateTexture('bird', 34, 34);
+    g.clear();
+
+    // Tower: Golden Gate style with cross-bracing
+    g.fillStyle(ORANGE).fillRect(0, 0, TOWER_W, H);
+    g.fillStyle(ORANGE_LIGHT).fillRect(0, 0, 6, H);
+    g.fillStyle(0x8e2a1f).fillRect(TOWER_W - 6, 0, 6, H);
+    g.lineStyle(4, 0x8e2a1f);
+    for (let y = 0; y < H; y += 48) {
+      g.strokeRect(10, y, TOWER_W - 20, 48);
+      g.lineBetween(10, y, TOWER_W - 10, y + 48);
+      g.lineBetween(TOWER_W - 10, y, 10, y + 48);
+    }
+    g.fillStyle(0x8e2a1f).fillRect(0, 0, TOWER_W, 10);
+    g.generateTexture('tower', TOWER_W, H);
+    g.clear();
+
+    // Skyline with Transamerica-style pyramid
+    const sw = 400, sh = 200;
+    g.fillStyle(0x5d7a96);
+    const blocks = [[0, 90, 40], [40, 120, 36], [76, 70, 44], [260, 100, 40], [300, 80, 50], [350, 110, 50]];
+    blocks.forEach(([x, h, w]) => g.fillRect(x, sh - h, w, h));
+    g.fillTriangle(180, sh - 190, 150, sh, 210, sh);
+    g.fillRect(120, sh - 70, 28, 70);
+    g.fillRect(212, sh - 60, 40, 60);
+    g.fillStyle(0xdfe8f0);
+    blocks.forEach(([x, h, w]) => {
+      for (let wy = sh - h + 8; wy < sh - 6; wy += 14) g.fillRect(x + 6, wy, 4, 5).fillRect(x + w - 12, wy, 4, 5);
+    });
+    g.generateTexture('skyline', sw, sh);
+    g.clear();
+
+    // Fog bands (two densities)
+    [['fogFar', 0.35, 90], ['fogNear', 0.55, 70]].forEach(([key, alpha, h]) => {
+      g.fillStyle(0xffffff, alpha);
+      for (let x = 0; x < 400; x += 50) g.fillEllipse(x + 25, h / 2 + 4 * Math.sin(x), 120, h * 0.7);
+      g.generateTexture(key, 400, h);
+      g.clear();
+    });
+
+    // Ground with a cable car on top
+    g.fillStyle(0x3d3d4a).fillRect(0, 0, 400, GROUND_H);
+    g.fillStyle(0x6b6b7a).fillRect(0, 0, 400, 6);
+    g.fillStyle(0xffd54f);
+    for (let x = 0; x < 400; x += 40) g.fillRect(x, 30, 20, 4);
+    g.generateTexture('ground', 400, GROUND_H);
+    g.clear();
+
+    g.fillStyle(0x1f5f3a).fillRect(0, 8, 60, 22);
+    g.fillStyle(0xf5e6a8).fillRect(0, 22, 60, 8);
+    g.fillStyle(0x9ad1e8);
+    for (let x = 6; x < 54; x += 16) g.fillRect(x, 12, 11, 9);
+    g.fillStyle(0x1f5f3a).fillRect(0, 4, 60, 4);
+    g.fillStyle(0x222222).fillCircle(12, 32, 5).fillCircle(48, 32, 5);
+    g.lineStyle(2, 0x222222).lineBetween(30, 4, 30, -10);
+    g.generateTexture('cablecar', 60, 38);
+    g.destroy();
+  }
+
+  buildBackground() {
+    this.cameras.main.setBackgroundColor('#9fc3d9');
+    this.add.rectangle(0, 0, W, H, 0xf2b880, 0.35).setOrigin(0).setDepth(-10);
+    this.layers = [
+      { sprite: this.add.tileSprite(0, GROUND_Y - 230, W, 90, 'fogFar').setOrigin(0).setDepth(-9), speed: 0.15 },
+      { sprite: this.add.tileSprite(0, GROUND_Y - 200, W, 200, 'skyline').setOrigin(0).setDepth(-8), speed: 0.25 },
+      { sprite: this.add.tileSprite(0, GROUND_Y - 90, W, 70, 'fogNear').setOrigin(0).setDepth(-7), speed: 0.5 },
+    ];
+    this.ground = this.add.tileSprite(0, GROUND_Y, W, GROUND_H, 'ground').setOrigin(0).setDepth(20);
+    this.cableCar = this.add.image(-70, GROUND_Y - 30, 'cablecar').setOrigin(0).setDepth(19);
+    this.scrolling = true;
+  }
+
+  buildHud() {
+    const style = { fontFamily: 'Arial, sans-serif', fontStyle: 'bold', color: '#ffffff', stroke: '#1b2a41', strokeThickness: 5 };
+    this.scoreText = this.add.text(W / 2, 40, '0', { ...style, fontSize: '48px' }).setOrigin(0.5).setDepth(30);
+    this.bestText = this.add.text(W - 10, 10, '', { ...style, fontSize: '16px', strokeThickness: 3 }).setOrigin(1, 0).setDepth(30);
+    this.promptText = this.add.text(W / 2, H / 2 + 70, '', { ...style, fontSize: '22px', align: 'center' }).setOrigin(0.5).setDepth(30);
+    this.titleText = this.add.text(W / 2, 150, '', { ...style, fontSize: '34px', align: 'center', color: '#ffb199' }).setOrigin(0.5).setDepth(30);
+    this.soundText = this.add.text(10, 10, '', { ...style, fontSize: '16px', strokeThickness: 3 })
+      .setDepth(30).setInteractive({ useHandCursor: true });
+    this.soundText.on('pointerdown', (pointer, x, y, event) => { event.stopPropagation(); this.toggleSound(); });
+    this.toggleSoundLabel();
+  }
+
+  toggleSound() { this.sfx.toggle(); this.toggleSoundLabel(); }
+  toggleSoundLabel() { this.soundText.setText(this.sfx.enabled ? 'Sound: ON (M)' : 'Sound: OFF (M)'); }
+
+  // ---------- input ----------
+  bindInput() {
+    this.input.on('pointerdown', () => this.handleAction());
+    this.input.keyboard.on('keydown-SPACE', (e) => { e.preventDefault(); this.handleAction(); });
+    this.input.keyboard.on('keydown-UP', (e) => { e.preventDefault(); this.handleAction(); });
+    this.input.keyboard.on('keydown-M', () => this.toggleSound());
+  }
+
+  handleAction() {
+    if (this.state === 'ready') {
+      this.startRun();
+      this.flap();
+    } else if (this.state === 'playing') {
+      this.flap();
+    } else if (this.state === 'over' && this.time.now - this.overAt > RESTART_LOCK_MS) {
+      this.resetRun();
+    }
+  }
+
+  flap() {
+    this.bird.setVelocityY(FLAP_VELOCITY);
+    this.sfx.flap();
+  }
+
+  // ---------- run lifecycle ----------
+  resetRun() {
+    if (this.spawnTimer) this.spawnTimer.remove(false);
+    this.spawnTimer = null;
+    this.towers.clear(true, true);
+    this.score = 0;
+    this.state = 'ready';
+    this.scrolling = true;
+    this.bird.setPosition(BIRD_X, H / 2).setVelocity(0, 0).setAngle(0);
+    this.bird.body.setAllowGravity(false);
+    this.scoreText.setText('0');
+    this.bestText.setText('Best: ' + this.best);
+    this.titleText.setText('PLATFORM\nSAN FRAN');
+    this.promptText.setText('Tap / click / Space to fly');
+  }
+
+  startRun() {
+    this.state = 'playing';
+    this.bird.body.setAllowGravity(true);
+    this.bird.body.setGravityY(GRAVITY);
+    this.titleText.setText('');
+    this.promptText.setText('');
+    this.spawnTowers();
+    this.spawnTimer = this.time.addEvent({ delay: SPAWN_INTERVAL_MS, loop: true, callback: () => this.spawnTowers() });
+  }
+
+  endRun() {
+    if (this.state !== 'playing') return;
+    this.state = 'over';
+    this.overAt = this.time.now;
+    this.scrolling = false;
+    this.spawnTimer.remove(false);
+    this.spawnTimer = null;
+    this.towers.getChildren().forEach((t) => t.body.setVelocityX(0));
+    this.sfx.crash();
+    this.cameras.main.shake(150, 0.01);
+    if (this.score > this.best) {
+      this.best = this.score;
+      saveBest(this.best);
+    }
+    this.bestText.setText('Best: ' + this.best);
+    this.titleText.setText('GAME OVER\nScore: ' + this.score);
+    this.promptText.setText('Tap / click / Space to restart');
+  }
+
+  spawnTowers() {
+    const center = Phaser.Math.Between(GAP_MIN_CENTER, GAP_MAX_CENTER);
+    const x = W + TOWER_W;
+    const top = this.towers.create(x, center - GAP_SIZE / 2, 'tower').setOrigin(0.5, 1).setFlipY(true);
+    const bottom = this.towers.create(x, center + GAP_SIZE / 2, 'tower').setOrigin(0.5, 0);
+    top.setDepth(5);
+    bottom.setDepth(5);
+    [top, bottom].forEach((t) => {
+      t.body.setAllowGravity(false);
+      t.body.setImmovable(true);
+      t.body.setVelocityX(-SCROLL_SPEED);
+    });
+    top.scorer = true; // the top tower of each pair awards the point
+  }
+
+  // ---------- frame loop ----------
+  update(time, delta) {
+    if (this.scrolling) {
+      const dx = (SCROLL_SPEED * delta) / 1000;
+      this.layers.forEach((l) => { l.sprite.tilePositionX += dx * l.speed; });
+      this.ground.tilePositionX += dx;
+      this.cableCar.x -= dx * 0.6;
+      if (this.cableCar.x < -80) this.cableCar.x = W + Phaser.Math.Between(200, 600);
+    }
+    if (this.state === 'ready') {
+      this.bird.y = H / 2 + Math.sin(time / 250) * 8;
+      return;
+    }
+    if (this.state === 'playing') this.updatePlaying();
+    else this.bird.setAngle(Math.min(90, this.bird.angle + 6));
+  }
+
+  updatePlaying() {
+    const bird = this.bird;
+    bird.setAngle(Phaser.Math.Clamp(bird.body.velocity.y / 6 - 10, -25, 80));
+    if (bird.y < 12) {
+      bird.y = 12;
+      if (bird.body.velocity.y < 0) bird.setVelocityY(0);
+    }
+    if (bird.y > GROUND_Y - 14) {
+      this.endRun();
+      return;
+    }
+    this.towers.getChildren().slice().forEach((t) => {
+      if (t.x < -TOWER_W) { t.destroy(); return; }
+      if (t.scorer && !t.passed && t.x < BIRD_X - TOWER_W / 2) {
+        t.passed = true;
+        this.score += 1;
+        this.scoreText.setText(String(this.score));
+        this.sfx.score();
+      }
+    });
   }
 }
 
 const config = {
   type: Phaser.AUTO,
-  width: 400,
-  height: 600,
+  width: W,
+  height: H,
   parent: document.body,
-  backgroundColor: '#71c5cf',
+  backgroundColor: '#9fc3d9',
   physics: {
     default: 'arcade',
     arcade: {
